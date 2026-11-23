@@ -568,3 +568,170 @@ document.querySelectorAll("[data-cmos-inverter]").forEach(inverter => {
 
 
 })();
+
+// Optional STD performance checks. Nothing runs until called in DevTools:
+//   await runActivityPerformanceTests()
+//   downloadActivityPerformanceCSV()
+// Two clicks per discovered control; this is transition coverage in the current
+// input context, not exhaustive NAND/NOR/XOR/parity truth-table coverage.
+(() => {
+  let running = false;
+
+  function waitForFrames() {
+    return new Promise((resolve, reject) => {
+      let first, second;
+      const finish = error => {
+        clearTimeout(timer);
+        cancelAnimationFrame(first);
+        cancelAnimationFrame(second);
+        document.removeEventListener("visibilitychange", onVisibility);
+        error ? reject(error) : resolve();
+      };
+      const onVisibility = () => {
+        if (document.hidden) finish(new Error("Tab was hidden; rerun with the page visible."));
+      };
+      const timer = setTimeout(() => finish(new Error("Animation frames timed out.")), 5000);
+      document.addEventListener("visibilitychange", onVisibility);
+      if (document.hidden) { onVisibility(); return; }
+      first = requestAnimationFrame(() => {
+        second = requestAnimationFrame(() => finish());
+      });
+    });
+  }
+
+  function discoverControls() {
+    const controls = [];
+    const add = (panel, button, name, state) => {
+      if (button) controls.push({ panel, button, name, state });
+    };
+    // Button captions describe the NEXT value, so the current bit is its inverse.
+    const bitState = button => {
+      const match = button.textContent.trim().match(/to\s+([01])\s*$/i);
+      if (!match) throw new Error("Cannot read input state: " + button.textContent);
+      return String(1 - Number(match[1]));
+    };
+    document.querySelectorAll("#part-1-transistor-circuits [data-mosfet]").forEach((panel, i) => {
+      const button = panel.querySelector("button");
+      add(panel, button, `${panel.dataset.mosfet} ${i + 1}: A`, () => bitState(button));
+    });
+    document.querySelectorAll("[data-cmos-inverter]").forEach((panel, i) => {
+      const button = panel.querySelector("[data-inverter-toggle]");
+      add(panel, button, `CMOS inverter ${i + 1}: A`, () => bitState(button));
+    });
+    document.querySelectorAll("[data-cmos-gates]").forEach((panel, i) => {
+      const toggle = panel.querySelector("[data-gate-toggle]");
+      const gate = () => toggle.getAttribute("aria-checked") === "true" ? "NOR" : "NAND";
+      add(panel, toggle, `CMOS gates ${i + 1}: gate selection`, gate);
+      panel.querySelectorAll("[data-gate-input]").forEach(button => {
+        add(panel, button, `CMOS gates ${i + 1}: ${button.dataset.gateInput}`,
+          () => `${gate()}, ${button.dataset.gateInput}=${bitState(button)}`);
+      });
+    });
+    for (const [kind, title] of [["xor", "XOR"], ["parity", "3-bit parity"]]) {
+      document.querySelectorAll(`[data-cmos-${kind}]`).forEach((panel, i) => {
+        panel.querySelectorAll(`[data-${kind}-input]`).forEach(button => {
+          add(panel, button, `${title} ${i + 1}: ${button.dataset[kind + "Input"]}`,
+            () => bitState(button));
+        });
+      });
+    }
+    return controls;
+  }
+
+  const svgSnapshot = panel => Array.from(panel.querySelectorAll("svg"), svg => svg.outerHTML).join("\n");
+  const round = number => Number(number.toFixed(2));
+
+  window.runActivityPerformanceTests = async function ({ iterations = 1, thresholdMs = 100 } = {}) {
+    if (running) throw new Error("Performance tests are already running.");
+    if (!Number.isInteger(iterations) || iterations < 1 || iterations > 100) {
+      throw new Error("iterations must be an integer from 1 to 100.");
+    }
+    if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) throw new Error("thresholdMs must be positive.");
+    if (document.hidden) throw new Error("Keep the activity page visible during the test.");
+    const controls = discoverControls();
+    if (!controls.length) throw new Error("No supported activity controls found on this page.");
+    running = true;
+    // Clear previous results so a failed rerun cannot export stale evidence.
+    window.activityPerformanceResults = null;
+    const rows = [];
+    const scroll = { x: window.scrollX, y: window.scrollY };
+    const started = new Date().toISOString();
+    try {
+      for (const [index, control] of controls.entries()) {
+        const { panel, button, name, state } = control;
+        if (button.disabled || !button.getClientRects().length) throw new Error(`Control unavailable: ${name}`);
+        if (!panel.querySelector("svg")) throw new Error(`No SVG found for ${name}`);
+        button.scrollIntoView({ behavior: "instant", block: "center" });
+        await waitForFrames(); // Exclude scrolling and its rendering from the measurement.
+        const initialState = state();
+        try {
+          for (let run = 1; run <= iterations; run++) {
+            for (let transition = 1; transition <= 2; transition++) {
+              const before = state();
+              const svgBefore = svgSnapshot(panel);
+              const start = performance.now();
+              button.click();
+              const handlerMs = performance.now() - start;
+              await waitForFrames();
+              const estimateMs = performance.now() - start;
+              const after = state();
+              const changed = before !== after && svgBefore !== svgSnapshot(panel);
+              rows.push({
+                "Test ID": `PERF-${String(index + 1).padStart(2, "0")}${transition === 1 ? "a" : "b"}`,
+                Control: name, Run: run, Before: before, After: after,
+                "Handler (ms)": round(handlerMs),
+                "Two-frame estimate (ms)": round(estimateMs),
+                "Threshold (ms)": thresholdMs,
+                "SVG changed": changed ? "YES" : "NO",
+                "Estimate result": changed && estimateMs < thresholdMs ? "PASS" : "FAIL"
+              });
+            }
+          }
+        } finally {
+          // Paired toggles restore state; also restore after an interrupted pair.
+          if (state() !== initialState) button.click();
+        }
+      }
+      const times = rows.map(row => row["Two-frame estimate (ms)"]);
+      const summary = {
+        controls: controls.length, transitions: rows.length,
+        passed: rows.filter(row => row["Estimate result"] === "PASS").length,
+        failed: rows.filter(row => row["Estimate result"] === "FAIL").length,
+        maximumEstimateMs: Math.max(...times),
+        meanEstimateMs: round(times.reduce((a, b) => a + b, 0) / times.length)
+      };
+      const metadata = {
+        started, url: location.href, userAgent: navigator.userAgent,
+        viewport: `${window.innerWidth}x${window.innerHeight}`, iterations, thresholdMs,
+        method: "Synthetic click to second requestAnimationFrame; estimate only, not INP or exact paint timing.",
+        coverage: "Two transitions per control in its current input context; not exhaustive truth tables."
+      };
+      const columns = Object.keys(rows[0]);
+      const escape = value => '"' + String(value).replace(/"/g, '""') + '"';
+      const csv = [columns, ...rows.map(row => columns.map(key => row[key]))]
+        .map(row => row.map(escape).join(",")).join("\r\n");
+      const result = { rows, summary, metadata, csv };
+      window.activityPerformanceResults = result;
+      console.table(rows);
+      console.info("Activity performance summary", summary, metadata);
+      console.info("Cross-check the slowest activity using a real click in DevTools Performance.");
+      return result;
+    } finally {
+      window.scrollTo({ left: scroll.x, top: scroll.y, behavior: "instant" });
+      running = false;
+    }
+  };
+
+  window.downloadActivityPerformanceCSV = function () {
+    const result = window.activityPerformanceResults;
+    if (!result) throw new Error("Run await runActivityPerformanceTests() successfully first.");
+    const url = URL.createObjectURL(new Blob(["\uFEFF", result.csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "Activity_Performance_Results.csv";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+})();
