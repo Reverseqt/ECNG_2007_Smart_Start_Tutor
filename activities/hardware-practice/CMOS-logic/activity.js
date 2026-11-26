@@ -43,7 +43,7 @@ document.querySelectorAll("#part-1-transistor-circuits [data-mosfet]").forEach(c
 
   inputLabel.textContent = "A = " + input;
   stateLabel.textContent = mosfet + (on ? " on" : " off");
-  outputLabel.textContent = outputLabel.dataset.circuitOutput + "B = " + output;
+  outputLabel.textContent = outputLabel.dataset.circuitOutput + "Y = " + output;
 
   mosfetPath.setAttribute("class", on ? outputSignal : "signal");
   resistorPath.setAttribute("class", on ? "signal" : outputSignal);
